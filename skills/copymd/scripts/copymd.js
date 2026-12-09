@@ -5,7 +5,14 @@
 // vendor/markdown-it.min.js loaded in front of it by the `copymd` wrapper,
 // so nothing has to be installed.
 //
-//   copymd <session-id> [n | ? | list]
+//   copymd <session-id> [n | ? | list] --preview   show answer n with numbered lines
+//   copymd <session-id> n --keep <first>-<last>      copy only those lines of answer n
+//   copymd <session-id> [n | ? | list]               copy all of answer n
+//
+// The skill previews first, so the model can leave out lines addressed to the
+// user (an intro such as "Here is a text to paste:", a closing offer), then
+// copies the kept range. The model only names line numbers; the text it copies
+// is the transcript's, never retyped.
 //
 // The clipboard gets HTML and RTF for rich paste targets, and the Markdown
 // source as the plain-text flavour so plain fields still get the source.
@@ -23,7 +30,7 @@ class Failure extends Error {}
 
 function run(argv) {
   try {
-    return copyAnswer(argv[0], argv[1]);
+    return copyAnswer(argv[0], argv[1], argv[2], argv[3]);
   } catch (e) {
     if (!(e instanceof Failure)) throw e;
     const err = $.NSFileHandle.fileHandleWithStandardError;
@@ -32,8 +39,9 @@ function run(argv) {
   }
 }
 
-function copyAnswer(sessionId, choice) {
+function copyAnswer(sessionId, choice, mode, range) {
   choice = (choice || '1').trim() || '1';
+  if (mode !== undefined && mode !== '--preview' && mode !== '--keep') throw new Failure(USAGE);
   const answers = readAnswers(findTranscript(sessionId));
   if (choice === '?' || choice === 'list') {
     if (!answers.length) throw new Failure('No answers in this session yet');
@@ -47,8 +55,40 @@ function copyAnswer(sessionId, choice) {
   const n = Number(choice);
   if (!answers.length) throw new Failure('No answers in this session yet');
   if (n > answers.length) throw new Failure('Only ' + answers.length + ' answers in this session');
-  setClipboard(answers[answers.length - n]);
+  const answer = answers[answers.length - n];
+  if (mode === '--preview') return preview(n, answer);
+  setClipboard(mode === '--keep' ? keepLines(answer, range) : answer);
   return 'ok';
+}
+
+// The answer with numbered lines, fenced so its Markdown is shown as it is. The
+// fence is longer than any backtick run in the answer, so code in it cannot close it.
+function preview(n, answer) {
+  const lines = answer.split('\n');
+  const width = String(lines.length).length;
+  const runs = answer.match(/`+/g) || [];
+  const fence = '`'.repeat(Math.max(3, ...runs.map(r => r.length + 1)));
+  const numbered = lines.map((l, i) => String(i + 1).padStart(width) + '| ' + l);
+  return 'Answer ' + n + ', ' + lines.length + ' lines:\n' + fence + '\n' + numbered.join('\n') + '\n' + fence;
+}
+
+function keepLines(answer, range) {
+  const lines = answer.split('\n');
+  const m = /^(\d+)-(\d+)$/.exec((range || '').trim());
+  if (!m) throw new Failure('--keep takes a line range such as 3-27');
+  const first = Number(m[1]);
+  const last = Number(m[2]);
+  if (first < 1 || last > lines.length || first > last) {
+    throw new Failure('Line range ' + range + ' is outside the answer\'s ' + lines.length + ' lines');
+  }
+  const kept = lines.slice(first - 1, last);
+  // A range that starts or ends inside a code block would render the rest as code.
+  if (kept.filter(l => /^\s*(```|~~~)/.test(l)).length % 2 !== 0) {
+    throw new Failure('Line range ' + range + ' cuts a code block in two');
+  }
+  const text = kept.join('\n').trim();
+  if (!text) throw new Failure('Line range ' + range + ' has no text');
+  return text;
 }
 
 // --- The session transcript ---
